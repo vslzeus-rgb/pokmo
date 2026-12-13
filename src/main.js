@@ -1,20 +1,112 @@
 import * as THREE from 'three';
 import { creatures, makeCreature } from './creatures.js';
-    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 
+const defaults = { nectar: 0, bond: 0, caught: [], tapPower: 1, autoRate: 0, encounter: 0, tapLevel: 0, autoLevel: 0 };
+let state = { ...defaults };
+let toastTimer;
+let saveTimer;
+let saveQueue = Promise.resolve();
+let authenticated = false;
+let currentCreature = creatures[state.encounter % creatures.length];
+const $ = (id) => document.getElementById(id);
 
-    const saveKey = 'grovebound-kanto-save';
-    const defaults = { nectar: 0, bond: 0, caught: [], tapPower: 1, autoRate: 0, encounter: 0, tapLevel: 0, autoLevel: 0 };
-    let state = { ...defaults, ...loadState() };
-    let toastTimer;
-    let currentCreature = creatures[state.encounter % creatures.length];
-    const $ = (id) => document.getElementById(id);
+function save() {
+  if (!authenticated) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const snapshot = { ...state, caught: state.caught.map((entry) => ({ ...entry })) };
+    saveQueue = saveQueue.catch(() => {}).then(async () => {
+      const response = await fetch('/api/progress', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(snapshot),
+      });
+      if (response.status === 401) {
+        authenticated = false;
+        window.location.assign('/');
+        return;
+      }
+      if (!response.ok) throw new Error('Could not save your field journal.');
+    }).catch((error) => showToast(error.message));
+  }, 250);
+}
 
-    function loadState() {
-      try { return JSON.parse(localStorage.getItem(saveKey) || '{}'); } catch { return {}; }
+function setAuthStatus(message, isError = false) {
+  const status = $('auth-status');
+  status.textContent = message;
+  status.classList.toggle('error', isError);
+}
+
+function showSignIn(message, isError = false) {
+  authenticated = false;
+  $('game-app').hidden = true;
+  $('auth-screen').hidden = false;
+  setAuthStatus(message, isError);
+}
+
+function setupProviderButtons(providers) {
+  const enabled = new Set(providers.filter((provider) => provider.enabled).map((provider) => provider.id));
+  document.querySelectorAll('.provider-button').forEach((button) => {
+    const provider = button.dataset.provider;
+    if (enabled.has(provider)) {
+      button.href = `/auth/${provider}`;
+      button.removeAttribute('aria-disabled');
+      button.removeAttribute('tabindex');
+    } else {
+      button.removeAttribute('href');
+      button.setAttribute('aria-disabled', 'true');
+      button.tabIndex = -1;
     }
-    function save() { localStorage.setItem(saveKey, JSON.stringify(state)); }
+  });
+  if (enabled.size === 0) {
+    setAuthStatus('Sign-in providers are not configured yet. Add the provider credentials to .env to enable sign-in.', true);
+  } else {
+    setAuthStatus('Choose a provider to continue.');
+  }
+}
+
+function startGame(session) {
+  state = { ...defaults, ...session.progress, caught: session.progress?.caught || [] };
+  currentCreature = creatures[state.encounter % creatures.length];
+  $('account-name').textContent = session.user.email || session.user.displayName;
+  $('auth-screen').hidden = true;
+  $('game-app').hidden = false;
+  authenticated = true;
+  renderUI();
+  setupScene();
+}
+
+async function boot() {
+  const providerResponse = await fetch('/api/auth/providers', { credentials: 'same-origin' });
+  if (!providerResponse.ok) throw new Error('The sign-in service is unavailable.');
+  const { providers } = await providerResponse.json();
+  setupProviderButtons(providers);
+
+  const authError = new URLSearchParams(window.location.search).get('authError');
+  if (authError) {
+    const messages = {
+      cancelled: 'Sign-in was cancelled. You can try again.',
+      callback: 'Sign-in could not be completed. Please try again.',
+      expired: 'That sign-in link expired. Please start again.',
+      'not-configured': 'That sign-in provider is not configured yet.',
+      provider: 'Could not connect to that provider. Please try again.',
+    };
+    setAuthStatus(messages[authError] || 'Sign-in failed. Please try again.', true);
+    window.history.replaceState({}, '', '/');
+  }
+
+  const sessionResponse = await fetch('/api/auth/session', { credentials: 'same-origin' });
+  if (!sessionResponse.ok) throw new Error('Could not check your account session.');
+  const session = await sessionResponse.json();
+  if (!session.authenticated) {
+    $('auth-screen').hidden = false;
+    return;
+  }
+  startGame(session);
+}
     function costTap() { return Math.floor(18 * Math.pow(1.65, state.tapLevel)); }
     function costAuto() { return Math.floor(35 * Math.pow(1.75, state.autoLevel)); }
     function showToast(message) {
@@ -225,4 +317,13 @@ import { creatures, makeCreature } from './creatures.js';
       if (item.textContent.includes('Habitats')) showToast('Three habitats found nearby: grove, ember and tide');
       if (item.textContent.includes('Wild encounter')) showToast('You are exploring the Sunlit Clearing');
     }));
-    renderUI(); setupScene();
+    $('signout-btn').addEventListener('click', async () => {
+      clearTimeout(saveTimer);
+      await saveQueue.catch(() => {});
+      const response = await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+      if (response.ok) window.location.assign('/');
+      else showToast('Could not sign out. Please try again.');
+    });
+    boot().catch((error) => {
+      showSignIn(error.message || 'The sign-in service is unavailable.', true);
+    });
